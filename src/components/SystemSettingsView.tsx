@@ -19,8 +19,9 @@ import {
   Info,
   Globe
 } from "lucide-react";
-import { auth, deleteUserAccount, executeLegacyCloudSanitization, getUsernameFromEmail } from "../lib/firebase";
+import { auth, deleteUserAccount, executeLegacyCloudSanitization, getUsernameFromEmail, saveDefaultTimerSettings } from "../lib/firebase";
 import { sqliteHelper, SQLiteOperationLog } from "../lib/sqlite_helper";
+import { db } from "../lib/dexie_db";
 import { 
   updateProfile, 
   updateEmail, 
@@ -66,6 +67,102 @@ export default function SystemSettingsView({ myProfile, onUpdateProfile }: Syste
   });
 
   const [dbUrlSaveMsg, setDbUrlSaveMsg] = useState<string | null>(null);
+
+  // Default Timer configurations state
+  const [timerDuration, setTimerDuration] = useState(25);
+  const [breakDuration, setBreakDuration] = useState(5);
+  const [autoBreak, setAutoBreak] = useState(false);
+  const [autoPomo, setAutoPomo] = useState(false);
+  const [autoSwAfterBreak, setAutoSwAfterBreak] = useState(false);
+  const [presenceVisible, setPresenceVisible] = useState(true);
+  const [timerSaveMsg, setTimerSaveMsg] = useState<string | null>(null);
+  const [timerSaveError, setTimerSaveError] = useState<string | null>(null);
+  const [timerSaveLoading, setTimerSaveLoading] = useState(false);
+
+  // Load configuration from local cache (Dexie) on mount or active page change
+  useEffect(() => {
+    const loadCachedTimerConfigs = async () => {
+      try {
+        const cached = await db.timerSettings.get("config");
+        if (cached && cached.value) {
+          const val = cached.value;
+          if (val.timerDurationMinutes !== undefined) setTimerDuration(val.timerDurationMinutes);
+          if (val.stopwatchBreakDurationMinutes !== undefined) setBreakDuration(val.stopwatchBreakDurationMinutes);
+          if (val.autoStartBreak !== undefined) setAutoBreak(val.autoStartBreak);
+          if (val.autoStartPomo !== undefined) setAutoPomo(val.autoStartPomo);
+          if (val.autoStartStopwatchAfterBreak !== undefined) setAutoSwAfterBreak(val.autoStartStopwatchAfterBreak);
+          if (val.publicPresenceVisible !== undefined) setPresenceVisible(val.publicPresenceVisible);
+        } else {
+          // Fallback to localStorage
+          const pomoLocal = localStorage.getItem("life_os_pomodoro_minutes");
+          const breakLocal = localStorage.getItem("life_os_break_minutes");
+          const autoBreakLocal = localStorage.getItem("life_os_auto_start_break");
+          const autoPomoLocal = localStorage.getItem("life_os_auto_start_pomo");
+          const autoSwLocal = localStorage.getItem("life_os_auto_start_sw_after_break");
+          const presenceLocal = localStorage.getItem("life_os_public_presence_visible");
+
+          if (pomoLocal) setTimerDuration(JSON.parse(pomoLocal));
+          if (breakLocal) setBreakDuration(JSON.parse(breakLocal));
+          if (autoBreakLocal) setAutoBreak(JSON.parse(autoBreakLocal));
+          if (autoPomoLocal) setAutoPomo(JSON.parse(autoPomoLocal));
+          if (autoSwLocal) setAutoSwAfterBreak(JSON.parse(autoSwLocal));
+          if (presenceLocal) setPresenceVisible(JSON.parse(presenceLocal));
+        }
+      } catch (err) {
+        console.error("Failed to load cached timer configs from Dexie:", err);
+      }
+    };
+
+    if (activePage === "timer") {
+      loadCachedTimerConfigs();
+    }
+  }, [activePage]);
+
+  const handleSaveTimerSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTimerSaveLoading(true);
+    setTimerSaveMsg(null);
+    setTimerSaveError(null);
+
+    try {
+      const username = getUsernameFromEmail(auth.currentUser?.email || "");
+      if (!username) {
+        throw new Error("Authentication user or profile name is missing.");
+      }
+
+      const payload = {
+        timerDurationMinutes: Number(timerDuration),
+        stopwatchBreakDurationMinutes: Number(breakDuration),
+        autoStartBreak: autoBreak,
+        autoStartPomo: autoPomo,
+        autoStartStopwatchAfterBreak: autoSwAfterBreak,
+        publicPresenceVisible: presenceVisible
+      };
+
+      // 1. Save directly to Cloud Firestore & RTDB signal
+      await saveDefaultTimerSettings(username, payload);
+
+      // 2. Optimistically update local Dexie cache and localStorage
+      await db.timerSettings.put({ key: "config", value: payload });
+
+      localStorage.setItem("life_os_pomodoro_minutes", JSON.stringify(Number(timerDuration)));
+      localStorage.setItem("life_os_break_minutes", JSON.stringify(Number(breakDuration)));
+      localStorage.setItem("life_os_auto_start_break", JSON.stringify(autoBreak));
+      localStorage.setItem("life_os_auto_start_pomo", JSON.stringify(autoPomo));
+      localStorage.setItem("life_os_auto_start_sw_after_break", JSON.stringify(autoSwAfterBreak));
+      localStorage.setItem("life_os_public_presence_visible", JSON.stringify(presenceVisible));
+
+      setTimerSaveMsg("Default timer configurations and button settings saved successfully!");
+      
+      // Dispatch global change events to refresh UI displays
+      window.dispatchEvent(new Event("life_os_sqlite_changed"));
+      window.dispatchEvent(new Event("life_os_timer_settings_changed"));
+    } catch (err: any) {
+      setTimerSaveError(err.message || "Failed to save configurations.");
+    } finally {
+      setTimerSaveLoading(false);
+    }
+  };
 
   const handleSaveDbUrlOverride = (e: React.FormEvent) => {
     e.preventDefault();
@@ -746,6 +843,178 @@ export default function SystemSettingsView({ myProfile, onUpdateProfile }: Syste
     );
   }
 
+  if (activePage === 'timer') {
+    return (
+      <div className="max-w-2xl mx-auto h-full space-y-6 pb-12 animate-in fade-in slide-in-from-right-4 duration-300">
+        <button onClick={() => setActivePage(null)} className="flex items-center gap-2 text-gray-400 hover:text-white transition-colors text-sm font-bold tracking-wider cursor-pointer">
+          <ArrowLeft size={16} /> BACK TO SETTINGS
+        </button>
+
+        <div className="bg-[#09090C] border border-gray-900 rounded-2xl p-6 space-y-6 shadow-2xl relative overflow-hidden">
+          <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-emerald-500/0 via-emerald-500/50 to-emerald-500/0" />
+          
+          <div>
+            <h2 className="text-sm font-black uppercase tracking-wider text-white">Timer & Button Configurations</h2>
+            <p className="text-xs text-gray-500 mt-1">Configure default session durations and automatic transition settings synced to cloud server.</p>
+          </div>
+
+          {timerSaveMsg && (
+            <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs rounded-xl flex items-start gap-2.5 font-mono animate-in fade-in duration-200">
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{timerSaveMsg}</span>
+            </div>
+          )}
+
+          {timerSaveError && (
+            <div className="p-3.5 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl flex items-start gap-2.5 font-mono animate-in fade-in duration-200">
+              <XCircle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{timerSaveError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSaveTimerSettings} className="space-y-6">
+            {/* Durations Group */}
+            <div className="bg-[#121216] border border-gray-800/80 rounded-xl p-5 space-y-4">
+              <h3 className="text-[11px] font-bold text-white uppercase tracking-wider flex items-center gap-1.5 border-b border-gray-800/50 pb-2">
+                <Sliders size={13} className="text-emerald-400" /> Default Durations
+              </h3>
+              
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[10px] font-mono text-gray-500 uppercase tracking-widest mb-1.5">
+                    Default Pomodoro (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="180"
+                    required
+                    value={timerDuration}
+                    onChange={(e) => setTimerDuration(Number(e.target.value))}
+                    className="w-full bg-[#09090C] border border-gray-800 focus:border-emerald-500/50 text-sm px-3.5 h-10 rounded-xl outline-none text-white transition-all font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono text-gray-500 uppercase tracking-widest mb-1.5">
+                    Default Break (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="180"
+                    required
+                    value={breakDuration}
+                    onChange={(e) => setBreakDuration(Number(e.target.value))}
+                    className="w-full bg-[#09090C] border border-gray-800 focus:border-emerald-500/50 text-sm px-3.5 h-10 rounded-xl outline-none text-white transition-all font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Toggle Configuration Switches */}
+            <div className="bg-[#121216] border border-gray-800/80 rounded-xl p-5 space-y-4">
+              <h3 className="text-[11px] font-bold text-white uppercase tracking-wider flex items-center gap-1.5 border-b border-gray-800/50 pb-2">
+                <Settings size={13} className="text-emerald-400" /> Behavior & Button Settings
+              </h3>
+
+              <div className="space-y-4">
+                {/* Auto Start Break */}
+                <div className="flex items-center justify-between gap-4 py-1">
+                  <div className="space-y-0.5">
+                    <div className="text-white font-bold text-xs tracking-wide">Auto-Start Break Phase</div>
+                    <div className="text-gray-500 text-[11px] leading-normal font-sans">
+                      Automatically launch the break timer session when focus work terminates
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={autoBreak} 
+                      onChange={(e) => setAutoBreak(e.target.checked)} 
+                      className="sr-only peer" 
+                    />
+                    <div className="w-9 h-5 bg-gray-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-gray-300 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500 peer-checked:after:bg-white peer-checked:after:border-white"></div>
+                  </label>
+                </div>
+
+                <div className="h-px bg-gray-800/40" />
+
+                {/* Auto Start Pomo */}
+                <div className="flex items-center justify-between gap-4 py-1">
+                  <div className="space-y-0.5">
+                    <div className="text-white font-bold text-xs tracking-wide">Auto-Start Next Pomodoro</div>
+                    <div className="text-gray-500 text-[11px] leading-normal font-sans">
+                      Automatically initiate the next focus interval immediately after break timer ends
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={autoPomo} 
+                      onChange={(e) => setAutoPomo(e.target.checked)} 
+                      className="sr-only peer" 
+                    />
+                    <div className="w-9 h-5 bg-gray-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-gray-300 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500 peer-checked:after:bg-white peer-checked:after:border-white"></div>
+                  </label>
+                </div>
+
+                <div className="h-px bg-gray-800/40" />
+
+                {/* Auto Start Stopwatch after break */}
+                <div className="flex items-center justify-between gap-4 py-1">
+                  <div className="space-y-0.5">
+                    <div className="text-white font-bold text-xs tracking-wide">Auto-Start Stopwatch after Break</div>
+                    <div className="text-gray-500 text-[11px] leading-normal font-sans">
+                      Automatically start the stopwatch tracking when your rest interval terminates
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={autoSwAfterBreak} 
+                      onChange={(e) => setAutoSwAfterBreak(e.target.checked)} 
+                      className="sr-only peer" 
+                    />
+                    <div className="w-9 h-5 bg-gray-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-gray-300 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500 peer-checked:after:bg-white peer-checked:after:border-white"></div>
+                  </label>
+                </div>
+
+                <div className="h-px bg-gray-800/40" />
+
+                {/* Presence Visibility Toggle */}
+                <div className="flex items-center justify-between gap-4 py-1">
+                  <div className="space-y-0.5">
+                    <div className="text-white font-bold text-xs tracking-wide">Public Presence Visible</div>
+                    <div className="text-gray-500 text-[11px] leading-normal font-sans">
+                      Make your real-time active study session status visible to friends in study lobbies
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={presenceVisible} 
+                      onChange={(e) => setPresenceVisible(e.target.checked)} 
+                      className="sr-only peer" 
+                    />
+                    <div className="w-9 h-5 bg-gray-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-gray-300 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500 peer-checked:after:bg-white peer-checked:after:border-white"></div>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={timerSaveLoading}
+              className="w-full h-12 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800/50 text-white font-bold rounded-xl text-xs tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg shadow-emerald-600/20 animate-in fade-in duration-300"
+            >
+              <Save className="h-4 w-4" /> {timerSaveLoading ? "SAVING TO CLOUD..." : "SAVE TIMER CONFIGURATIONS"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   if (activePage === 'system') {
     return (
       <div className="max-w-2xl mx-auto h-full space-y-6 pb-12 animate-in fade-in slide-in-from-right-4 duration-300">
@@ -1060,6 +1329,20 @@ export default function SystemSettingsView({ myProfile, onUpdateProfile }: Syste
               </div>
             </div>
             <ChevronRight size={18} className="text-gray-600 group-hover:text-amber-500 transition-colors" />
+          </button>
+
+          <div className="h-px bg-gray-900 ml-16 mr-4 my-1" />
+
+          {/* DEFAULT TIMER CONFIGS */}
+          <button onClick={() => setActivePage('timer')} className="w-full flex items-center justify-between p-3 hover:bg-white/5 rounded-xl text-left transition-colors group cursor-pointer">
+            <div className="flex items-center gap-4">
+              <div className="bg-emerald-500 p-2.5 rounded-full text-black"><Sliders size={20} /></div>
+              <div>
+                <div className="text-white font-bold text-sm tracking-wide group-hover:text-emerald-500 transition-colors">DEFAULT TIMER CONFIGS</div>
+                <div className="text-gray-500 text-xs mt-0.5">Configure default durations, auto-start, and study presence settings</div>
+              </div>
+            </div>
+            <ChevronRight size={18} className="text-gray-600 group-hover:text-emerald-500 transition-colors" />
           </button>
         </div>
       </div>

@@ -40,7 +40,7 @@ import {
   push,
   serverTimestamp
 } from "firebase/database";
-import { getFirestore, doc, setDoc, increment } from "firebase/firestore";
+import { getFirestore, doc, setDoc, increment, serverTimestamp as firestoreServerTimestamp } from "firebase/firestore";
 import { getWebDeviceId } from "./deviceIdProvider";
 const getFirebaseConfig = () => {
   let dbUrl = import.meta.env.VITE_FIREBASE_DATABASE_URL || "https://lifeosca.asia-southeast1.firebasedatabase.app";
@@ -123,12 +123,17 @@ export const storage = getStorage(app);
 // Server time offset synchronization for timezone & clock alignment between devices
 let serverTimeOffset = 0;
 if (typeof window !== "undefined") {
+  const cachedOffset = localStorage.getItem("firebase_server_time_offset");
+  if (cachedOffset) {
+    serverTimeOffset = Number(cachedOffset);
+  }
   try {
     const offsetRef = ref(database, ".info/serverTimeOffset");
     onValue(offsetRef, (snapshot) => {
       const val = snapshot.val();
       if (typeof val === "number") {
         serverTimeOffset = val;
+        localStorage.setItem("firebase_server_time_offset", String(val));
         console.log("[Firebase Server Time] Synchronized offset updated:", val, "ms");
       }
     });
@@ -673,21 +678,22 @@ export const executeLegacyCloudSanitization = async (username: string): Promise<
     if (!snapshot.exists() || snapshot.val() !== true) {
       console.log("Legacy configuration detected! Initiating cloud sanitization for:", username);
       
-      // 1. Wipe old legacy folders that bloat RTDB bandwidth
+      // Wipe old legacy folders that bloat RTDB bandwidth
       await set(ref(database, `users/${username}/focus_records`), null);
       await set(ref(database, `users/${username}/history_logs`), null);
       await set(ref(database, `users/${username}/old_timer_settings`), null);
+      await set(ref(database, `users/${username}/active_session`), null);
+      await set(ref(database, `users/${username}/active_timer`), null);
       
-      // 2. Reset the active session scratchpad to a clean IDLE state
       const cleanIdleState = {
-        status: "IDLE",
-        baseFocusTimeMs: 0,
-        lastEventTimestampMs: Date.now(),
-        timeline: null
+        status: "RELAXING",
+        lastModifiedTs: Date.now(),
+        profileLastUpdatedTs: Date.now(),
+        devices: {}
       };
-      await set(ref(database, `users/${username}/active_session`), cleanIdleState);
+      await set(ref(database, `users/${username}`), cleanIdleState);
       
-      // 3. Stamp migration flag so this cleanup never runs again
+      // Stamp migration flag so this cleanup never runs again
       await set(migrationRef, true);
       
       console.log("Cloud sanitization complete! RTDB Hot Node is now 100% clean.");
@@ -711,7 +717,7 @@ export const updateMyProfile = async (email: string | null, nickname: string, em
     nickname,
     emoji,
     photoURL: photoURL || "",
-    lastUpdatedTimestamp: Date.now()
+    profileLastUpdatedTs: Date.now()
   });
 };
 
@@ -722,7 +728,7 @@ export const updateMyProfile = async (email: string | null, nickname: string, em
 // Isolated Realtime Listeners
 export const listenToActiveTimer = (username: string, callback: (data: any) => void): (() => void) => {
   if (!username) return () => {};
-  const timerRef = ref(database, `users/${username}/active_session`);
+  const timerRef = ref(database, `users/${username}`);
   const onValueCallback = (snapshot: DataSnapshot) => {
     callback(snapshot.exists() ? snapshot.val() : null);
   };
@@ -733,9 +739,9 @@ export const listenToActiveTimer = (username: string, callback: (data: any) => v
 };
 
 /**
- * Lamport Monotonic Guard on /active_session:
- * Protects the hot active_session node with a transaction.
- * If incomingPayload.lastEventTimestampMs <= cloudServer.lastEventTimestampMs, the write is rejected
+ * Lamport Monotonic Guard on root users/{username}:
+ * Protects the hot root user node with a transaction.
+ * If incomingPayload.lastModifiedTs <= cloudServer.lastModifiedTs, the write is rejected
  * and the winning cloud state is returned so the client can rollback.
  */
 export const syncActiveSessionToRtdb = async (
@@ -743,37 +749,64 @@ export const syncActiveSessionToRtdb = async (
   payload: any
 ): Promise<{ success: boolean; rollbackState?: any }> => {
   if (!username) return { success: false };
-  const sessionRef = ref(database, `users/${username}/active_session`);
+  const userRef = ref(database, `users/${username}`);
 
   let rollbackState: any = null;
   let success = false;
 
   try {
-    const txResult = await runTransaction(sessionRef, (currentCloudState) => {
-      const incomingTs = payload.lastEventTsMs ?? payload.lastEventTimestampMs ?? Date.now();
+    const txResult = await runTransaction(userRef, (currentCloudState) => {
+      const incomingTs = payload.lastModifiedTs ?? Date.now();
 
       if (currentCloudState) {
-        const cloudTs = currentCloudState.lastEventTsMs ?? currentCloudState.lastEventTimestampMs ?? 0;
+        const cloudTs = currentCloudState.lastModifiedTs ?? 0;
         if (incomingTs <= cloudTs) {
-          // Reject incoming write! Abort transaction by returning undefined
           rollbackState = currentCloudState;
           return; 
         }
       }
 
-      // Accept incoming payload
       success = true;
-      return {
-        ...currentCloudState,
-        ...payload,
-        // Enforce both timestamp formats for safety across platforms
-        lastEventTsMs: incomingTs,
-        lastEventTimestampMs: incomingTs
+
+      const deviceId = getWebDeviceId();
+      const currentDevices = currentCloudState?.devices || {};
+      const todayFocusMs = payload.todayFocusMs ?? 0;
+      
+      const updatedDevices = {
+        ...currentDevices,
+        [deviceId]: {
+          deviceName: typeof navigator !== "undefined" ? navigator.userAgent || "Web Device" : "Web Device",
+          todayFocusMs: todayFocusMs
+        }
       };
+
+      let finalPayload = {
+        ...currentCloudState,
+        status: payload.status,
+        lastModifiedTs: incomingTs,
+        profileLastUpdatedTs: payload.profileLastUpdatedTs ?? currentCloudState?.profileLastUpdatedTs ?? Date.now(),
+        devices: updatedDevices,
+        mode: payload.mode !== undefined ? payload.mode : (currentCloudState?.mode ?? null),
+        currentTask: payload.currentTask !== undefined ? payload.currentTask : (currentCloudState?.currentTask ?? null),
+        currentTag: payload.currentTag !== undefined ? payload.currentTag : (currentCloudState?.currentTag ?? null),
+        sessionId: payload.sessionId !== undefined ? payload.sessionId : (currentCloudState?.sessionId ?? null),
+        timelineJson: payload.timelineJson !== undefined ? payload.timelineJson : (currentCloudState?.timelineJson ?? null),
+        syncSettings: payload.syncSettings !== undefined ? payload.syncSettings : (currentCloudState?.syncSettings ?? null)
+      };
+
+      if (payload.status === "RELAXING") {
+        finalPayload.mode = null;
+        finalPayload.currentTask = null;
+        finalPayload.currentTag = null;
+        finalPayload.sessionId = null;
+        finalPayload.timelineJson = null;
+        finalPayload.syncSettings = null;
+      }
+
+      return finalPayload;
     });
 
     if (txResult.committed && success) {
-      await syncUserRootFromTimer(username, txResult.snapshot.val());
       return { success: true };
     } else {
       return { success: false, rollbackState };
@@ -825,15 +858,35 @@ export const saveTimerSettings = async (username: string, settings: {
   });
 };
 
+export const saveDefaultTimerSettings = async (username: string, settings: {
+  timerDurationMinutes?: number;
+  stopwatchBreakDurationMinutes?: number;
+  autoStartBreak?: boolean;
+  autoStartPomo?: boolean;
+  autoStartStopwatchAfterBreak?: boolean;
+  publicPresenceVisible?: boolean;
+}) => {
+  if (!username) return;
+
+  // 1. Save directly to Cloud Firestore at users/{username}/settings/config
+  const configDocRef = doc(firestore, "users", username, "settings", "config");
+  await setDoc(configDocRef, settings, { merge: true });
+
+  // 2. Ping the RTDB root node users/{username} by updating settingsLastUpdatedTs with serverTimestamp()
+  const userRef = ref(database, `users/${username}`);
+  await update(userRef, {
+    settingsLastUpdatedTs: serverTimestamp()
+  });
+};
+
 
 // One-time profile fetcher
 export const toggleWebSessionMode = async (username: string, toPomodoro: boolean) => {
   if (!username) return;
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  await update(timerRef, {
-    isStopwatchMode: !toPomodoro,
+  const userRef = ref(database, `users/${username}`);
+  await update(userRef, {
     mode: toPomodoro ? "POMODORO" : "STOPWATCH",
-    lastUpdatedTimestamp: Date.now()
+    lastModifiedTs: Date.now()
   });
 };
 
@@ -844,226 +897,9 @@ export const fetchUserProfile = async (username: string): Promise<any> => {
   return snapshot.exists() ? snapshot.val() : null;
 };
 
-// Thin-Client Transactions
-const syncUserRootFromTimer = async (username: string, timerData: any) => {
-  if (!username || !timerData) return;
-  const userRootRef = ref(database, `users/${username}`);
-  await update(userRootRef, {
-    isFocusing: timerData.status === "FOCUSING",
-    focusStatus: timerData.status,
-    lastResumeTimeMs: timerData.status === "FOCUSING" ? timerData.startTimeMs : null,
-    accumulatedTimeMs: timerData.accumulatedFocusMs || 0,
-    isStopwatchMode: !!timerData.isStopwatchMode,
-    mode: timerData.mode || (timerData.isStopwatchMode ? "STOPWATCH" : "POMODORO"),
-    currentTaskTitle: timerData.taskTitle || null,
-    lastUpdatedTimestamp: getServerTime()
-  }).catch((err) => { console.error("syncUserRootFromTimer error:", err); });
-};
-
-/**
- * @deprecated Use local sqliteHelper / Dexie outbox queue routing instead.
- * Directly starting a thin-client web session.
- */
-export const startWebSession = async (username: string, taskTitle: string, tag: string, isStopwatchMode?: boolean, durationMinutes?: number) => {
-  if (!username) return;
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  const txResult = await runTransaction(timerRef, (currentData) => {
-    const now = getServerTime();
-    
-    // Check if we are resuming a paused session
-    if (currentData && (currentData.status === "PAUSED" || currentData.status === "BREAK")) {
-      const existingIsStopwatchMode = currentData.isStopwatchMode ?? !!isStopwatchMode;
-      const existingMode = currentData.mode || (existingIsStopwatchMode ? "STOPWATCH" : "POMODORO");
-      if (currentData.status === "BREAK") {
-        const focusMs = currentData.accumulatedFocusMs || 0;
-        return {
-          ...currentData,
-          status: "FOCUSING",
-          mode: existingMode,
-          isStopwatchMode: existingIsStopwatchMode,
-          startTimeMs: now,
-          targetEndTimeMs: (!existingIsStopwatchMode && durationMinutes) ? (now + Math.max(0, (durationMinutes * 60 * 1000) - focusMs)) : 0,
-          focusDurationMinutes: durationMinutes || null,
-          lastUpdatedTimestamp: now
-        };
-      }
-
-      const isBreak = currentData.pausedFromStatus === "BREAK";
-      const focusMs = currentData.accumulatedFocusMs || 0;
-      const breakMs = currentData.accumulatedBreakMs || 0;
-      
-      if (isBreak) {
-        // Resume break phase
-        const bMins = currentData.breakDurationMinutes || 5;
-        const breakDurationMs = bMins * 60 * 1000;
-        return {
-          ...currentData,
-          status: "BREAK",
-          mode: existingMode,
-          isStopwatchMode: existingIsStopwatchMode,
-          startTimeMs: now,
-          targetEndTimeMs: now + Math.max(0, breakDurationMs - breakMs),
-          lastUpdatedTimestamp: now
-        };
-      } else {
-        // Resume focus phase
-        const fMins = durationMinutes || 25;
-        const focusDurationMs = fMins * 60 * 1000;
-        return {
-          ...currentData,
-          status: "FOCUSING",
-          mode: existingMode,
-          isStopwatchMode: existingIsStopwatchMode,
-          startTimeMs: now,
-          targetEndTimeMs: (!existingIsStopwatchMode && durationMinutes) ? (now + Math.max(0, focusDurationMs - focusMs)) : 0,
-          focusDurationMinutes: durationMinutes || null,
-          lastUpdatedTimestamp: now
-        };
-      }
-    }
-    
-    // Otherwise, starting a completely brand-new session (reset focus accumulation to 0)
-    return {
-      status: "FOCUSING",
-      mode: isStopwatchMode ? "STOPWATCH" : "POMODORO",
-      isStopwatchMode: !!isStopwatchMode,
-      startTimeMs: now,
-      accumulatedFocusMs: 0,
-      accumulatedBreakMs: 0,
-      taskTitle: taskTitle || "General Focus",
-      tag: tag || "Study",
-      targetEndTimeMs: (!isStopwatchMode && durationMinutes) ? (now + durationMinutes * 60 * 1000) : 0,
-      focusDurationMinutes: durationMinutes || null,
-      lastUpdatedTimestamp: now
-    };
-  });
-  if (txResult.committed && txResult.snapshot.exists()) {
-    await syncUserRootFromTimer(username, txResult.snapshot.val());
-  }
-};
-
 export const startWebBreak = async (username: string, durationMinutes: number, isStopwatchMode?: boolean) => {
-  if (!username) return;
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  const txResult = await runTransaction(timerRef, (currentData) => {
-    const now = getServerTime();
-    let focusMs = currentData?.accumulatedFocusMs || 0;
-    if (currentData?.status === "FOCUSING" && currentData?.startTimeMs) {
-      focusMs += (now - currentData.startTimeMs);
-    }
-    const finalIsStopwatch = currentData?.isStopwatchMode !== undefined ? currentData.isStopwatchMode : (isStopwatchMode ?? false);
-    return {
-      status: "BREAK",
-      mode: finalIsStopwatch ? "STOPWATCH" : "POMODORO",
-      isStopwatchMode: finalIsStopwatch,
-      startTimeMs: now,
-      accumulatedFocusMs: focusMs,
-      accumulatedBreakMs: 0,
-      taskTitle: "Taking a Break",
-      tag: "Break",
-      breakDurationMinutes: durationMinutes,
-      targetEndTimeMs: now + (durationMinutes * 60 * 1000),
-      lastUpdatedTimestamp: now
-    };
-  });
-  if (txResult.committed && txResult.snapshot.exists()) {
-    await syncUserRootFromTimer(username, txResult.snapshot.val());
-  }
-};
-
-export const updateTimerTaskAndTag = async (username: string, taskTitle: string, tag: string) => {
-  if (!username) return;
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  await update(timerRef, {
-    taskTitle: taskTitle || "General Focus",
-    tag: tag || "Study"
-  });
-  const userRootRef = ref(database, `users/${username}`);
-  await update(userRootRef, {
-    currentTaskTitle: taskTitle || "General Focus"
-  }).catch((err) => { console.error("updateTimerTaskAndTag error:", err); });
-};
-
-export const pauseWebSession = async (username: string, isStopwatchMode?: boolean) => {
-  if (!username) return;
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  const txResult = await runTransaction(timerRef, (currentData) => {
-    const now = getServerTime();
-    if (!currentData) {
-      return {
-        status: "PAUSED",
-        mode: isStopwatchMode ? "STOPWATCH" : "POMODORO",
-        isStopwatchMode: !!isStopwatchMode,
-        startTimeMs: 0,
-        accumulatedFocusMs: 0,
-        taskTitle: "",
-        tag: "",
-        lastUpdatedTimestamp: now
-      };
-    }
-    let additional = 0;
-    if (currentData.status === "FOCUSING" && currentData.startTimeMs) {
-      additional = now - currentData.startTimeMs;
-    }
-    return {
-      ...currentData,
-      status: "PAUSED",
-      mode: currentData.mode || (isStopwatchMode ? "STOPWATCH" : "POMODORO"),
-      isStopwatchMode: currentData.isStopwatchMode !== undefined ? currentData.isStopwatchMode : !!isStopwatchMode,
-      startTimeMs: 0,
-      accumulatedFocusMs: (currentData.accumulatedFocusMs || 0) + additional,
-      lastUpdatedTimestamp: now
-    };
-  });
-  if (txResult.committed && txResult.snapshot.exists()) {
-    await syncUserRootFromTimer(username, txResult.snapshot.val());
-  }
-};
-
-/**
- * @deprecated Use local sqliteHelper / Dexie outbox queue routing instead.
- * Directly ending a thin-client web session.
- */
-export const endWebSession = async (username: string, isStopwatchMode?: boolean) => {
-  if (!username) return { status: "RELAXING" };
-  const timerRef = ref(database, `users/${username}/active_timer`);
-  const txResult = await runTransaction(timerRef, (currentData) => {
-    const now = getServerTime();
-    const tzOffset = -new Date().getTimezoneOffset();
-    
-    let focusMs = 0;
-    let breakMs = 0;
-    
-    if (currentData) {
-      focusMs = currentData.accumulatedFocusMs || 0;
-      if (currentData.status === "FOCUSING" && currentData.startTimeMs) {
-        focusMs += (now - currentData.startTimeMs);
-      }
-      
-      breakMs = currentData.accumulatedBreakMs || 0;
-      if (currentData.status === "BREAK" && currentData.startTimeMs) {
-        breakMs += (now - currentData.startTimeMs);
-      }
-    }
-    
-    const finalIsStopwatch = currentData ? !!currentData.isStopwatchMode : !!isStopwatchMode;
-    return {
-      status: "RELAXING",
-      mode: finalIsStopwatch ? "STOPWATCH" : "POMODORO",
-      isStopwatchMode: finalIsStopwatch,
-      startTimeMs: 0,
-      accumulatedFocusMs: focusMs,
-      accumulatedBreakMs: breakMs,
-      timezoneOffsetMinutes: tzOffset,
-      taskTitle: currentData?.taskTitle || "General Focus",
-      tag: currentData?.tag || "Study",
-      lastUpdatedTimestamp: now
-    };
-  });
-  if (txResult.committed && txResult.snapshot.exists()) {
-    await syncUserRootFromTimer(username, txResult.snapshot.val());
-  }
-  return { status: "RELAXING" };
+  const { startWebBreakSession } = await import("./dexie_db");
+  await startWebBreakSession(durationMinutes);
 };
 
 // Ring focus bell / reminder for a friend
@@ -1141,14 +977,14 @@ export const addFocusRecordToDb = async (username: string, record: FocusRecord) 
     totalBreakTimeMs: 0,
     timezoneOffsetMinutes: tzOffset,
     mode: record.mode || "POMODORO",
-    lastModifiedMs: Number((record as any).lastModifiedMs) || Date.now(),
+    lastModifiedMs: firestoreServerTimestamp(),
     sourceDeviceId: getWebDeviceId()
   };
 
   try {
-    // 1. Save focus record document in daily_records subcollection under timer in Cloud Firestore
+    // 1. Save focus record document in daily_records subcollection under timer in Cloud Firestore with merge enabled to prevent duplicates
     const recordRef = doc(firestore, `users/${username}/timer/daily_records`, record.id);
-    await setDoc(recordRef, dbRecord);
+    await setDoc(recordRef, dbRecord, { merge: true });
 
     // 2. Update daily folder stats with atomic increments under timer
     const folderSummaryRef = doc(firestore, `users/${username}/timer/daily_folders`, dbRecord.dateString);

@@ -1,15 +1,13 @@
 import Dexie, { Table } from "dexie";
+import { calculateElapsedFromTimeline, getServerTime } from "./timeEngine";
+import { getWebDeviceId } from "./deviceIdProvider";
 
 // 1. Define Interfaces matching our Kotlin data classes
 export interface LocalActiveSession {
   sessionId: string;
-  status: "FOCUSING" | "PAUSED" | "IDLE";
+  status: "FOCUSING" | "PAUSED" | "IDLE" | "BREAK" | "RELAXING";
   tag: string;
   taskTitle: string;
-  baseFocusTimeMs: number;
-  lastEventTsMs: number;
-  baseFocusFormatted: string;
-  lastEventFormatted: string;
   timelineJson: string; // JSON array of event markers: [{ id, event, tsMs }]
   isCurrentLeader: number;
 }
@@ -98,11 +96,54 @@ function formatMsToHMS(ms: number): string {
   return [hrs, mins, secs].map(v => String(v).padStart(2, "0")).join(":");
 }
 
+/**
+ * Upserts an RTDB_LIVE_SYNC mutation. If a pending RTDB_LIVE_SYNC mutation is already in the outbox queue,
+ * we update its payload and action type instead of adding a new row.
+ */
+async function queueLiveSync(actionType: string, payload: any): Promise<void> {
+  const pending = await db.outboxQueue
+    .where("status")
+    .equals("PENDING")
+    .and(item => item.routingTarget === "RTDB_LIVE_SYNC")
+    .toArray();
+
+  if (pending.length > 0) {
+    const first = pending[0];
+    await db.outboxQueue.update(first.queueId!, {
+      actionType,
+      payloadJson: JSON.stringify(payload),
+      createdAtMs: getServerTime()
+    });
+  } else {
+    const nowMs = getServerTime();
+    await db.outboxQueue.add({
+      mutationId: `mut_${nowMs}`,
+      createdAtMs: nowMs,
+      routingTarget: "RTDB_LIVE_SYNC",
+      actionType,
+      payloadJson: JSON.stringify(payload),
+      retryCount: 0,
+      status: "PENDING"
+    });
+  }
+}
+
 // 3. Web Optimistic Start Method with Dexie Transaction
 export async function startWebFocusSession(tag: string, taskTitle: string): Promise<void> {
-  const nowMs = Date.now();
+  const nowMs = getServerTime();
   const sessionId = `sess_${nowMs}`;
-  
+  const timeline = [{ id: `-Nx_${nowMs}`, event: "start", tsMs: nowMs }];
+  const timelineJson = JSON.stringify(timeline);
+
+  const cachedConfig = await db.timerSettings.get("config");
+  const cachedVal = cachedConfig ? cachedConfig.value : null;
+  const pomoDurationMinutes = (cachedVal && cachedVal.timerDurationMinutes !== undefined)
+    ? Number(cachedVal.timerDurationMinutes)
+    : Number(localStorage.getItem("life_os_pomodoro_minutes") || 25);
+  const breakDurationMinutes = (cachedVal && cachedVal.stopwatchBreakDurationMinutes !== undefined)
+    ? Number(cachedVal.stopwatchBreakDurationMinutes)
+    : Number(localStorage.getItem("life_os_break_minutes") || 5);
+
   await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
     // Clear any previous active session
     await db.localActiveSession.clear();
@@ -113,68 +154,105 @@ export async function startWebFocusSession(tag: string, taskTitle: string): Prom
       status: "FOCUSING",
       tag,
       taskTitle,
-      baseFocusTimeMs: 0,
-      lastEventTsMs: nowMs,
-      baseFocusFormatted: "00:00:00",
-      lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-      timelineJson: JSON.stringify([{ id: `-Nx_${nowMs}`, event: "start", tsMs: nowMs }]),
+      timelineJson,
       isCurrentLeader: 1
     });
 
-    // B. Queue for Firebase RTDB Live Sync
-    await db.outboxQueue.add({
-      mutationId: `mut_${nowMs}`,
-      createdAtMs: nowMs,
-      routingTarget: "RTDB_LIVE_SYNC",
-      actionType: "START",
-      payloadJson: JSON.stringify({ sessionId, status: "FOCUSING", tag, taskTitle }),
-      retryCount: 0,
-      status: "PENDING"
+    // B. Queue or update RTDB Live Sync
+    await queueLiveSync("START", {
+      sessionId,
+      status: "FOCUSING",
+      currentTag: tag,
+      currentTask: taskTitle,
+      timelineJson,
+      lastModifiedTs: nowMs,
+      syncSettings: {
+        pomoDurationMinutes,
+        breakDurationMinutes,
+        starterDeviceId: getWebDeviceId()
+      }
+    });
+  });
+}
+
+export async function startWebBreakSession(durationMinutes: number): Promise<void> {
+  const nowMs = getServerTime();
+  const sessionId = `sess_${nowMs}`;
+  const timeline = [{ id: `-Nx_${nowMs}`, event: "break_start", tsMs: nowMs }];
+  const timelineJson = JSON.stringify(timeline);
+
+  const cachedConfig = await db.timerSettings.get("config");
+  const cachedVal = cachedConfig ? cachedConfig.value : null;
+  const pomoDurationMinutes = (cachedVal && cachedVal.timerDurationMinutes !== undefined)
+    ? Number(cachedVal.timerDurationMinutes)
+    : Number(localStorage.getItem("life_os_pomodoro_minutes") || 25);
+  const breakDurationMinutes = durationMinutes || ((cachedVal && cachedVal.stopwatchBreakDurationMinutes !== undefined)
+    ? Number(cachedVal.stopwatchBreakDurationMinutes)
+    : Number(localStorage.getItem("life_os_break_minutes") || 5));
+
+  await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
+    await db.localActiveSession.clear();
+
+    await db.localActiveSession.put({
+      sessionId,
+      status: "BREAK",
+      tag: "Break",
+      taskTitle: "Rest Phase",
+      timelineJson,
+      isCurrentLeader: 1
+    });
+
+    await queueLiveSync("BREAK", {
+      sessionId,
+      status: "BREAK",
+      currentTag: "Break",
+      currentTask: "Rest Phase",
+      timelineJson,
+      lastModifiedTs: nowMs,
+      syncSettings: {
+        pomoDurationMinutes,
+        breakDurationMinutes,
+        starterDeviceId: getWebDeviceId()
+      }
     });
   });
 }
 
 // 4. Web Optimistic Pause Method with Dexie Transaction
 export async function pauseWebFocusSession(): Promise<void> {
-  const nowMs = Date.now();
+  const nowMs = getServerTime();
   const sessions = await db.localActiveSession.toArray();
   if (sessions.length === 0) return;
   
   const current = sessions[0];
   if (current.status !== "FOCUSING") return;
 
-  const delta = nowMs - current.lastEventTsMs;
-  const nextBase = current.baseFocusTimeMs + delta;
-  
   const timeline = JSON.parse(current.timelineJson || "[]");
   timeline.push({ id: `-Nx_${nowMs}`, event: "pause", tsMs: nowMs });
+  const timelineJson = JSON.stringify(timeline);
 
   await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
     await db.localActiveSession.put({
       ...current,
       status: "PAUSED",
-      baseFocusTimeMs: nextBase,
-      lastEventTsMs: nowMs,
-      baseFocusFormatted: formatMsToHMS(nextBase),
-      lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-      timelineJson: JSON.stringify(timeline)
+      timelineJson
     });
 
-    await db.outboxQueue.add({
-      mutationId: `mut_${nowMs}`,
-      createdAtMs: nowMs,
-      routingTarget: "RTDB_LIVE_SYNC",
-      actionType: "PAUSE",
-      payloadJson: JSON.stringify({ sessionId: current.sessionId, status: "PAUSED", baseFocusTimeMs: nextBase }),
-      retryCount: 0,
-      status: "PENDING"
+    // Queue or update RTDB Live Sync
+    await queueLiveSync("PAUSE", {
+      sessionId: current.sessionId,
+      status: "PAUSED",
+      currentTag: current.tag,
+      currentTask: current.taskTitle,
+      timelineJson,
+      lastModifiedTs: nowMs
     });
   });
 }
 
 // 5. Web Optimistic Resume Method with Dexie Transaction
 export async function resumeWebFocusSession(): Promise<void> {
-  const nowMs = Date.now();
+  const nowMs = getServerTime();
   const sessions = await db.localActiveSession.toArray();
   if (sessions.length === 0) return;
 
@@ -183,88 +261,75 @@ export async function resumeWebFocusSession(): Promise<void> {
 
   const timeline = JSON.parse(current.timelineJson || "[]");
   timeline.push({ id: `-Nx_${nowMs}`, event: "resume", tsMs: nowMs });
+  const timelineJson = JSON.stringify(timeline);
 
   await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
     await db.localActiveSession.put({
       ...current,
       status: "FOCUSING",
-      lastEventTsMs: nowMs,
-      lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-      timelineJson: JSON.stringify(timeline)
+      timelineJson
     });
 
-    await db.outboxQueue.add({
-      mutationId: `mut_${nowMs}`,
-      createdAtMs: nowMs,
-      routingTarget: "RTDB_LIVE_SYNC",
-      actionType: "RESUME",
-      payloadJson: JSON.stringify({ sessionId: current.sessionId, status: "FOCUSING" }),
-      retryCount: 0,
-      status: "PENDING"
+    // Queue or update RTDB Live Sync
+    await queueLiveSync("RESUME", {
+      sessionId: current.sessionId,
+      status: "FOCUSING",
+      currentTag: current.tag,
+      currentTask: current.taskTitle,
+      timelineJson,
+      lastModifiedTs: nowMs
     });
   });
 }
 
 // 6. Web Subject Switch Method with Dexie Transaction
 export async function switchWebFocusSubject(newSubject: string): Promise<void> {
-  const nowMs = Date.now();
+  const nowMs = getServerTime();
   const sessions = await db.localActiveSession.toArray();
   if (sessions.length === 0) return;
 
   const current = sessions[0];
-  const delta = current.status === "FOCUSING" ? (nowMs - current.lastEventTsMs) : 0;
-  const nextBase = current.baseFocusTimeMs + delta;
-
   const timeline = JSON.parse(current.timelineJson || "[]");
   timeline.push({ id: `-Nx_${nowMs}`, event: "switch", tsMs: nowMs, newSubject });
+  const timelineJson = JSON.stringify(timeline);
 
   await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
     await db.localActiveSession.put({
       ...current,
       tag: newSubject,
-      baseFocusTimeMs: nextBase,
-      lastEventTsMs: nowMs,
-      baseFocusFormatted: formatMsToHMS(nextBase),
-      lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-      timelineJson: JSON.stringify(timeline)
+      timelineJson
     });
 
-    await db.outboxQueue.add({
-      mutationId: `mut_${nowMs}`,
-      createdAtMs: nowMs,
-      routingTarget: "RTDB_LIVE_SYNC",
-      actionType: "SWITCH_SUBJECT",
-      payloadJson: JSON.stringify({ sessionId: current.sessionId, tag: newSubject, baseFocusTimeMs: nextBase }),
-      retryCount: 0,
-      status: "PENDING"
+    // Queue or update RTDB Live Sync
+    await queueLiveSync("SWITCH_SUBJECT", {
+      sessionId: current.sessionId,
+      status: current.status,
+      currentTag: newSubject,
+      currentTask: current.taskTitle,
+      timelineJson,
+      lastModifiedTs: nowMs
     });
   });
 }
 
 // 7. Web End & Save Session Method with 10s short-circuit and LeetCode 56 Merger
 export async function endWebFocusSession(): Promise<{ success: boolean; error?: string }> {
-  const nowMs = Date.now();
+  const nowMs = getServerTime();
   const sessions = await db.localActiveSession.toArray();
   if (sessions.length === 0) {
     return { success: false, error: "No active session to end." };
   }
 
   const current = sessions[0];
-  const delta = current.status === "FOCUSING" ? (nowMs - current.lastEventTsMs) : 0;
-  const totalFocusMs = current.baseFocusTimeMs + delta;
+  const totalFocusMs = calculateElapsedFromTimeline(current.timelineJson, "FOCUS", nowMs);
 
   // --- 10-Second Short-Circuit Guard ---
   if (totalFocusMs < 10000) {
     await db.transaction("rw", [db.localActiveSession, db.outboxQueue], async () => {
       await db.localActiveSession.clear();
-      await db.outboxQueue.add({
-        mutationId: `mut_wipe_${nowMs}`,
-        createdAtMs: nowMs,
-        routingTarget: "RTDB_LIVE_SYNC",
-        actionType: "WIPE",
-        payloadJson: "{}",
-        retryCount: 0,
-        status: "PENDING"
+      await queueLiveSync("WIPE", {
+        status: "RELAXING",
+        lastModifiedTs: nowMs
       });
     });
     return { success: false, error: "Session too short to save (<10s). Local scratchpad wiped." };
@@ -272,11 +337,8 @@ export async function endWebFocusSession(): Promise<{ success: boolean; error?: 
 
   // --- LeetCode 56 Segment Merger logic applied to timelineJson ---
   const events = JSON.parse(current.timelineJson || "[]");
-  // Build intervals from events (start -> pause/switch/end)
   const intervals: { start: number; end: number }[] = [];
-  let currentStart = current.lastEventTsMs;
   
-  // Find start/resume/pause events and pair them
   let segmentStart: number | null = null;
   events.forEach((evt: any) => {
     if (evt.event === "start" || evt.event === "resume") {
@@ -290,7 +352,6 @@ export async function endWebFocusSession(): Promise<{ success: boolean; error?: 
     intervals.push({ start: segmentStart, end: nowMs });
   }
 
-  // Merge overlapping intervals (LeetCode 56)
   const mergedIntervals: { start: number; end: number }[] = [];
   if (intervals.length > 0) {
     const sorted = [...intervals].sort((a, b) => a.start - b.start);
@@ -340,6 +401,11 @@ export async function endWebFocusSession(): Promise<{ success: boolean; error?: 
       retryCount: 0,
       status: "PENDING"
     });
+    // Set status to RELAXING to clean remote state
+    await queueLiveSync("WIPE", {
+      status: "RELAXING",
+      lastModifiedTs: nowMs
+    });
   });
 
   return { success: true };
@@ -362,18 +428,58 @@ export async function clearDexieAll(): Promise<void> {
  * in case the Lamport Monotonic Guard rejects our optimistic write.
  */
 export async function rollbackWebActiveSession(session: any): Promise<void> {
+  const localSessions = await db.localActiveSession.toArray();
+  const nowMs = getServerTime();
+
+  if (localSessions.length > 0) {
+    const current = localSessions[0];
+    const totalFocusMs = calculateElapsedFromTimeline(current.timelineJson, "FOCUS", nowMs);
+
+    if (totalFocusMs > 60000) {
+      const dateString = new Date(nowMs).toISOString().slice(0, 10);
+      const recordId = `vault_rollback_${nowMs}`;
+
+      const historyRecord: LocalHistoryVault = {
+        recordId,
+        dateString,
+        subject: current.tag,
+        taskTitle: current.taskTitle,
+        startTimeMs: nowMs - totalFocusMs,
+        endTimeMs: nowMs,
+        totalFocusMs,
+        durationFormatted: formatMsToHMS(totalFocusMs),
+        startTimeFormatted: new Date(nowMs - totalFocusMs).toLocaleTimeString(),
+        endTimeFormatted: new Date(nowMs).toLocaleTimeString(),
+        isSyncedToFirestore: 0,
+        mode: "POMODORO",
+        lastModifiedMs: nowMs
+      };
+
+      await db.transaction("rw", [db.localHistoryVault, db.outboxQueue], async () => {
+        // Safe-archive locally and in outbox queue
+        await db.localHistoryVault.put(historyRecord);
+        await db.outboxQueue.add({
+          mutationId: `mut_rollback_archive_${nowMs}`,
+          createdAtMs: nowMs,
+          routingTarget: "FIRESTORE_DIRECT_VAULT",
+          actionType: "ARCHIVE_SESSION",
+          payloadJson: JSON.stringify(historyRecord),
+          retryCount: 0,
+          status: "PENDING"
+        });
+      });
+      console.log(`[Rollback Guard] Auto-archived local unarchived active session of ${totalFocusMs}ms.`);
+    }
+  }
+
   await db.localActiveSession.clear();
-  if (session && session.status !== "IDLE" && session.sessionId !== "none" && session.session_id !== "none") {
+  if (session && session.status !== "IDLE" && session.status !== "RELAXING" && session.sessionId !== "none" && session.session_id !== "none") {
     const sId = session.sessionId || session.session_id || "sess_unknown";
     await db.localActiveSession.put({
       sessionId: sId,
       status: session.status || "IDLE",
-      tag: session.tag || "",
-      taskTitle: session.taskTitle || session.task_title || "",
-      baseFocusTimeMs: session.baseFocusTimeMs || session.base_focus_time_ms || 0,
-      lastEventTsMs: session.lastEventTsMs || session.lastEventTimestampMs || Date.now(),
-      baseFocusFormatted: formatMsToHMS(session.baseFocusTimeMs || session.base_focus_time_ms || 0),
-      lastEventFormatted: new Date(session.lastEventTsMs || session.lastEventTimestampMs || Date.now()).toISOString().slice(11, 23),
+      tag: session.currentTag || session.tag || "",
+      taskTitle: session.currentTask || session.taskTitle || session.task_title || "",
       timelineJson: session.timelineJson || session.timeline_json || "[]",
       isCurrentLeader: 1
     });

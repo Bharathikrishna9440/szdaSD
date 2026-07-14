@@ -2,6 +2,7 @@
 import { database } from "./firebase";
 import { getActiveUsername, endAndArchiveWebSession } from "./webArchiver";
 import { db, LocalHistoryVault } from "./dexie_db";
+import { calculateElapsedFromTimeline } from "./timeEngine";
 import { ref, get, set } from "firebase/database";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
@@ -12,33 +13,35 @@ const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 export async function runWebJanitorOnBoot(): Promise<void> {
   try {
     const username = getActiveUsername();
-    const sessionRef = ref(database, `/users/${username}/active_session`);
-    const snapshot = await get(sessionRef);
+    const userRef = ref(database, `/users/${username}`);
+    const snapshot = await get(userRef);
     const serverState = snapshot.val();
 
     if (!serverState) return;
 
     const nowMs = Date.now();
 
-    if (serverState.status === "FOCUSING" || serverState.status === "PAUSED") {
-      const lastEvent = serverState.lastEventTsMs || serverState.lastEventTimestampMs || serverState.startTimeMs || nowMs;
-      const elapsedMs = nowMs - lastEvent;
+    if (serverState.status === "FOCUSING" || serverState.status === "PAUSED" || serverState.status === "BREAK") {
+      const timeline = serverState.timelineJson ? JSON.parse(serverState.timelineJson) : [];
+      const elapsedMs = calculateElapsedFromTimeline(serverState.timelineJson);
 
       // --- INTERCEPT ZOMBIE SESSION (> 6 HOURS) ---
       if (serverState.status === "FOCUSING" && elapsedMs > SIX_HOURS_MS) {
         console.warn("Janitor detected zombie web timer running > 6 hours! Executing rescue protocol...");
 
         // 1. Force update local Dexie scratchpad with a capped 6-hour duration
+        const baseStart = timeline.length > 0 ? timeline[0].tsMs : nowMs;
+        const cappedTimeline = [
+          ...timeline,
+          { id: `cap_${nowMs}`, event: "pause", tsMs: baseStart + SIX_HOURS_MS }
+        ];
+
         await db.localActiveSession.put({
           sessionId: serverState.sessionId || `sess_${nowMs}`,
           status: "PAUSED", // Freeze clock
-          tag: serverState.tag || "Study",
-          taskTitle: `${serverState.taskTitle || "Session"} [Auto-Capped by Janitor]`,
-          baseFocusTimeMs: SIX_HOURS_MS,
-          lastEventTsMs: nowMs,
-          baseFocusFormatted: "06:00:00",
-          lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-          timelineJson: serverState.timelineJson || JSON.stringify(serverState.timeline || []),
+          tag: serverState.currentTag || "Study",
+          taskTitle: `${serverState.currentTask || "Session"} [Auto-Capped by Janitor]`,
+          timelineJson: JSON.stringify(cappedTimeline),
           isCurrentLeader: 1
         });
 
@@ -46,17 +49,16 @@ export async function runWebJanitorOnBoot(): Promise<void> {
         await endAndArchiveWebSession();
 
         // 3. Clean wipe RTDB Hot Node
-        await set(sessionRef, {
-          sessionId: "none",
-          status: "IDLE",
-          tag: "",
-          taskTitle: "",
-          baseFocusTimeMs: 0,
-          lastEventTsMs: nowMs,
-          baseFocusFormatted: "00:00:00",
-          lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
-          timelineJson: "[]",
-          isCurrentLeader: 0
+        await set(userRef, {
+          ...serverState,
+          status: "RELAXING",
+          mode: null,
+          currentTask: null,
+          currentTag: null,
+          sessionId: null,
+          timelineJson: null,
+          syncSettings: null,
+          lastModifiedTs: nowMs
         });
 
         console.log("Janitor rescue complete: Session capped at exactly 06:00:00 and archived safely.");
@@ -66,13 +68,9 @@ export async function runWebJanitorOnBoot(): Promise<void> {
         await db.localActiveSession.put({
           sessionId: serverState.sessionId || `sess_${nowMs}`,
           status: serverState.status,
-          tag: serverState.tag || "Study",
-          taskTitle: serverState.taskTitle || "General Focus",
-          baseFocusTimeMs: serverState.baseFocusTimeMs || 0,
-          lastEventTsMs: lastEvent,
-          baseFocusFormatted: serverState.baseFocusFormatted || "00:00:00",
-          lastEventFormatted: serverState.lastEventFormatted || new Date(nowMs).toISOString().slice(11, 23),
-          timelineJson: serverState.timelineJson || JSON.stringify(serverState.timeline || []),
+          tag: serverState.currentTag || "Study",
+          taskTitle: serverState.currentTask || "General Focus",
+          timelineJson: serverState.timelineJson || "[]",
           isCurrentLeader: serverState.isCurrentLeader !== undefined ? serverState.isCurrentLeader : 1
         });
       }

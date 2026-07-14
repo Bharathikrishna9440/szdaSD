@@ -5,6 +5,7 @@
  */
 
 import { startWebFocusSession, pauseWebFocusSession, resumeWebFocusSession, switchWebFocusSubject, endWebFocusSession, processDexieOutboxRow, clearDexieAll, db } from "./dexie_db.ts";
+import { calculateElapsedFromTimeline } from "./timeEngine";
 
 export interface SQLiteOperationLog {
   timestamp: string;
@@ -670,8 +671,10 @@ export class SQLiteOpenHelper {
       tables["local_active_session"] = [];
     } else {
       const sId = session.sessionId || session.session_id || "sess_unknown";
-      const totalFocusMs = session.baseFocusTimeMs || session.base_focus_time_ms || 0;
-      const ts = session.lastEventTsMs || session.lastEventTimestampMs || Date.now();
+      const timelineJsonStr = session.timelineJson || session.timeline_json || "[]";
+      const totalFocusMs = calculateElapsedFromTimeline(timelineJsonStr);
+      const timeline = timelineJsonStr ? JSON.parse(timelineJsonStr) : [];
+      const ts = timeline.length > 0 ? timeline[timeline.length - 1].tsMs : Date.now();
       
       const formatDuration = (ms: number): string => {
         const sec = Math.floor(ms / 1000);
@@ -687,7 +690,7 @@ export class SQLiteOpenHelper {
         last_event_ts_ms: ts,
         base_focus_formatted: formatDuration(totalFocusMs),
         last_event_formatted: this.formatTimestamp(ts),
-        timeline_json: session.timelineJson || session.timeline_json || "[]",
+        timeline_json: timelineJsonStr,
         is_current_leader: 1
       };
       tables["local_active_session"] = [localSess];

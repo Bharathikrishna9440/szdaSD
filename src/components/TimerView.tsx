@@ -16,7 +16,7 @@ import { startWebHeartbeatLoop } from "../lib/webHeartbeat";
 import { subscribeToFriendsPresence, LeaderboardPeer } from "../lib/webLeaderboard";
 import { initializeWebAudio, sendWebNudgeBuzzer, listenForIncomingWebNudges } from "../lib/webBuzzer";
 import { logManualWebStudySession } from "../lib/manualLogEngine";
-import { getUniversalTimeMs } from "../lib/timeEngine";
+import { getUniversalTimeMs, calculateElapsedFromTimeline } from "../lib/timeEngine";
 
 function safeParse<T>(str: string | null, fallback: T): T {
   if (str === null || str === undefined || str === "undefined" || str === "") return fallback;
@@ -297,10 +297,25 @@ export default function TimerView({
         const status = activeTimer.status || "RELAXING";
         const isBreakPhase = status === "BREAK" || (status === "PAUSED" && activeTimer.pausedFromStatus === "BREAK");
         
-        baseMs = isBreakPhase 
-          ? (activeTimer.accumulatedBreakMs ? Number(activeTimer.accumulatedBreakMs) : 0)
-          : (activeTimer.accumulatedFocusMs ? Number(activeTimer.accumulatedFocusMs) : 0);
-        lastEventTs = activeTimer.startTimeMs ? Number(activeTimer.startTimeMs) : 0;
+        try {
+          const timeline = activeTimer.timelineJson ? JSON.parse(activeTimer.timelineJson) : [];
+          const sorted = [...timeline].sort((a, b) => a.tsMs - b.tsMs);
+          if (sorted.length > 0) {
+            const lastEvent = sorted[sorted.length - 1];
+            lastEventTs = lastEvent.tsMs;
+            baseMs = calculateElapsedFromTimeline(
+              activeTimer.timelineJson,
+              isBreakPhase ? "BREAK" : "FOCUS",
+              lastEventTs - 1
+            );
+          } else {
+            lastEventTs = 0;
+            baseMs = 0;
+          }
+        } catch (e) {
+          lastEventTs = 0;
+          baseMs = 0;
+        }
       } else {
         baseMs = accumulatedTimeMsRef.current || 0;
         lastEventTs = lastResumeTimeMsRef.current || 0;
@@ -328,27 +343,16 @@ export default function TimerView({
     if (currentUser) {
       const activeTimer = activeTimerData || {};
       const status = activeTimer.status || "RELAXING";
-      if (status === "RELAXING") {
+      if (status === "RELAXING" || status === "IDLE") {
         return 0;
       }
-      const startTimeMs = activeTimer.startTimeMs ? Number(activeTimer.startTimeMs) : 0;
-      const accumulatedFocusMs = activeTimer.accumulatedFocusMs ? Number(activeTimer.accumulatedFocusMs) : 0;
-      const accumulatedBreakMs = activeTimer.accumulatedBreakMs ? Number(activeTimer.accumulatedBreakMs) : 0;
       const isBreakPhase = status === "BREAK" || (status === "PAUSED" && activeTimer.pausedFromStatus === "BREAK");
-      
-      if (isBreakPhase) {
-        let elapsedMs = accumulatedBreakMs;
-        if (status === "BREAK" && startTimeMs > 0) {
-          elapsedMs += Math.max(0, synchronizedNow - startTimeMs);
-        }
-        return Math.max(0, Math.round(elapsedMs / 1000));
-      } else {
-        let elapsedMs = accumulatedFocusMs;
-        if (status === "FOCUSING" && startTimeMs > 0) {
-          elapsedMs += Math.max(0, synchronizedNow - startTimeMs); // Use 'synchronizedNow' to guarantee recalculation on every second!
-        }
-        return Math.max(0, Math.round(elapsedMs / 1000));
-      }
+      const elapsedMs = calculateElapsedFromTimeline(
+        activeTimer.timelineJson,
+        isBreakPhase ? "BREAK" : "FOCUS",
+        synchronizedNow
+      );
+      return Math.max(0, Math.round(elapsedMs / 1000));
     } else {
       // Offline mode fallback using local storage resume markers
       const lastResume = safeParse(localStorage.getItem("life_os_last_resume_time"), null);
@@ -996,7 +1000,7 @@ export default function TimerView({
         return;
       }
       const accumulatedMs = currentUser
-        ? (myStatusNode?.active_session?.accumulatedFocusMs || myStatusNode?.active_timer?.accumulatedFocusMs || myStatusNode?.active_session?.baseFocusTimeMs || myStatusNode?.active_timer?.baseFocusTimeMs || 0)
+        ? (activeTimerData?.timelineJson ? calculateElapsedFromTimeline(activeTimerData.timelineJson, "FOCUS") : 0)
         : safeParse(localStorage.getItem("life_os_accumulated_time"), 0);
       const accumulatedSecs = Math.round(accumulatedMs / 1000);
       if (accumulatedSecs >= 21600) {

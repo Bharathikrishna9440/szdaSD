@@ -66,6 +66,35 @@ export async function logManualWebStudySession(
     const approximatedStartMs = nowMs - durationMs;
     const recordId = `manual_${nowMs}_${subjectTag.toLowerCase()}`;
 
+    // --- STEP 3: DIRECT FIRESTORE WRITE & LOCAL SAVING (Bypassing outboxQueue) ---
+    let isSyncedToFirestore = 0;
+    const { auth, getUsernameFromEmail, addFocusRecordToDb } = await import("./firebase");
+    const currentUser = auth.currentUser;
+    const isOnline = typeof navigator !== "undefined" && navigator.onLine;
+
+    if (isOnline && currentUser) {
+      try {
+        const username = getUsernameFromEmail(currentUser.email);
+        const record = {
+          id: recordId,
+          taskTitle: taskTitle || "General Focus",
+          tag: subjectTag || "Study",
+          notes: "",
+          durationSeconds: Math.floor(durationMs / 1000),
+          durationMinutes: durationMinutes,
+          dateString: dateStr,
+          startTime: formatTimestamp(approximatedStartMs).substring(0, 8),
+          endTime: formatTimestamp(nowMs).substring(0, 8),
+          timestamp: approximatedStartMs,
+          mode: "MANUAL_LOG"
+        };
+        await addFocusRecordToDb(username, record);
+        isSyncedToFirestore = 1;
+      } catch (err) {
+        console.error("Direct manual log firestore sync failed:", err);
+      }
+    }
+
     const manualVaultRecord: LocalHistoryVault = {
       recordId,
       dateString: dateStr,
@@ -77,58 +106,22 @@ export async function logManualWebStudySession(
       durationFormatted: formatDuration(durationMs),
       startTimeFormatted: formatTimestamp(approximatedStartMs),
       endTimeFormatted: formatTimestamp(nowMs),
-      isSyncedToFirestore: 0,
+      isSyncedToFirestore,
       mode: "MANUAL_LOG", // Explicitly stamp the mode
       lastModifiedMs: nowMs,
       sourceDeviceId: getWebDeviceId()
     };
 
-    // --- STEP 3: ATOMIC DEXIE TRANSACTION & OUTBOX ENQUEUE ---
-    const cloudPayload = JSON.stringify({
-      recordId,
-      dateString: dateStr,
-      subject: subjectTag,
-      taskTitle,
-      mode: "MANUAL_LOG", // Explicitly replaces Pomodoro/Stopwatch
-      totalFocusMs: durationMs, // Ensure syncPendingOutboxQueue gets this
-      durationFormatted: formatDuration(durationMs),
-      startTimeFormatted: formatTimestamp(approximatedStartMs),
-      endTimeFormatted: formatTimestamp(nowMs),
-      loggedByDevice: "web_pwa_client",
-      isManualEntry: true,
-      lastModifiedMs: nowMs,
-      sourceDeviceId: getWebDeviceId()
-    });
-
-    await db.transaction("rw", [db.localHistoryVault, db.outboxQueue], async () => {
+    await db.transaction("rw", [db.localHistoryVault], async () => {
       // Save to local IndexedDB Vault
       await db.localHistoryVault.put(manualVaultRecord);
-
-      // Enqueue Outbox mutation
-      await db.outboxQueue.add({
-        mutationId: `mut_manual_${nowMs}`,
-        createdAtMs: nowMs,
-        routingTarget: "FIRESTORE_DIRECT_VAULT",
-        actionType: "ARCHIVE_SESSION",
-        payloadJson: cloudPayload,
-        retryCount: 0,
-        status: "PENDING"
-      });
     });
 
-    console.log(`Manual Web Log of ${durationMinutes}m saved! Triggering background drainer...`);
+    console.log(`Manual Web Log of ${durationMinutes}m saved directly (synced: ${isSyncedToFirestore})!`);
 
     if (typeof window !== "undefined") {
       // Dispatch database change event to refresh any local UI counters
       window.dispatchEvent(new Event("life_os_sqlite_changed"));
-    }
-
-    if (navigator.onLine && (window as any).drainWebOutboxQueue) {
-      try {
-        (window as any).drainWebOutboxQueue();
-      } catch (err) {
-        console.error("Failed to trigger background drainer:", err);
-      }
     }
 
     return { success: true, message: `Successfully logged ${durationMinutes}m of manual study time!` };

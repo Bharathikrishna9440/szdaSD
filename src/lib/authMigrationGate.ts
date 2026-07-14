@@ -51,7 +51,7 @@ export async function enforceFirebaseSchemaConsensus(username: string): Promise<
 
     console.log(`[Consensus] Migrating ${username} to schema_version: 2...`);
 
-    // 1. Whitelist of user info fields to preserve while stripping deprecated ones (like lastButtonClicked, focusStatus, isStopwatchMode)
+    // 1. Whitelist of user info fields to preserve while stripping deprecated ones
     const preserveFields = ["name", "nickname", "email", "photoURL", "isGoogleUser", "status", "lastUpdatedTimestamp"];
     const cleanedUserInfo: any = {};
     
@@ -68,7 +68,7 @@ export async function enforceFirebaseSchemaConsensus(username: string): Promise<
     await set(userRef, cleanedUserInfo);
 
     // 2. Clear obsolete sub-nodes that bloat bandwidth
-    const obsoleteSubNodes = ["focus_records", "history_logs", "bells", "requests", "transfer", "today_stats", "active_timer"];
+    const obsoleteSubNodes = ["focus_records", "history_logs", "bells", "requests", "transfer", "today_stats", "active_timer", "active_session"];
     for (const subNode of obsoleteSubNodes) {
       await set(ref(database, `users/${username}/${subNode}`), null);
     }
@@ -76,19 +76,18 @@ export async function enforceFirebaseSchemaConsensus(username: string): Promise<
     // Also clear the obsolete root bell node just in case
     await set(ref(database, `bells/${username}`), null);
 
-    // 3. Initialize clean baselines for active_session and public_presence
+    // 3. Initialize clean baselines for flat user state and public_presence
     const nowMs = Date.now();
-    const cleanActiveSession = {
-      sessionId: "none",
-      status: "IDLE",
-      tag: "",
-      taskTitle: "",
-      baseFocusTimeMs: 0,
-      lastEventTsMs: nowMs,
-      baseFocusFormatted: "00:00:00",
-      lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
+    const cleanActiveSessionFlat = {
+      status: "RELAXING",
+      mode: null,
+      currentTask: null,
+      currentTag: null,
+      sessionId: null,
       timelineJson: "[]",
-      isCurrentLeader: 0
+      syncSettings: null,
+      lastModifiedTs: nowMs,
+      schema_version: 2
     };
 
     const cleanPublicPresence = {
@@ -97,7 +96,7 @@ export async function enforceFirebaseSchemaConsensus(username: string): Promise<
       device: "web_pwa_client"
     };
 
-    await set(ref(database, `users/${username}/active_session`), cleanActiveSession);
+    await set(userRef, cleanActiveSessionFlat);
     await set(ref(database, `public_presence/${username}`), cleanPublicPresence);
 
     console.log(`[Consensus] Successfully migrated user ${username} to schema_version: 2. Baselines initialized.`);

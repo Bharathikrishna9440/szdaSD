@@ -11,6 +11,30 @@ let isSyncing = false;
  * Main function to synchronize any pending outbox mutations from Dexie & SQLite simulator to the cloud.
  */
 export async function syncPendingOutboxQueue(): Promise<{ successCount: number; failedCount: number }> {
+  if (typeof navigator === "undefined" || !navigator.locks) {
+    return syncPendingOutboxQueueInternal();
+  }
+
+  let result = { successCount: 0, failedCount: 0 };
+  try {
+    await navigator.locks.request("life_os_sync_lock", { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        console.log("[Lock] Another browser tab is currently running syncPendingOutboxQueue. Skipping execution.");
+        return;
+      }
+      result = await syncPendingOutboxQueueInternal();
+    });
+  } catch (err) {
+    console.error("[Lock] Web locks execution failed:", err);
+    result = await syncPendingOutboxQueueInternal();
+  }
+  return result;
+}
+
+/**
+ * Main function to synchronize any pending outbox mutations from Dexie & SQLite simulator to the cloud.
+ */
+async function syncPendingOutboxQueueInternal(): Promise<{ successCount: number; failedCount: number }> {
   if (isSyncing) {
     return { successCount: 0, failedCount: 0 };
   }
@@ -95,25 +119,19 @@ export async function syncPendingOutboxQueue(): Promise<{ successCount: number; 
           if (mutation.actionType === "WIPE" || mutation.actionType === "END") {
             const nowMs = Date.now();
             syncPayload = {
-              sessionId: "none",
-              status: "IDLE",
-              tag: "",
-              taskTitle: "",
-              baseFocusTimeMs: 0,
-              lastEventTsMs: nowMs,
-              lastEventTimestampMs: nowMs,
-              baseFocusFormatted: "00:00:00",
-              lastEventFormatted: new Date(nowMs).toISOString().slice(11, 23),
+              status: "RELAXING",
+              mode: null,
+              currentTask: null,
+              currentTag: null,
+              sessionId: null,
               timelineJson: "[]",
-              isCurrentLeader: 0
+              syncSettings: null,
+              lastModifiedTs: nowMs
             };
           } else {
-            // Ensure timestamp keys are set on the payload
-            if (!syncPayload.lastEventTsMs) {
-              syncPayload.lastEventTsMs = syncPayload.lastEventTimestampMs || Date.now();
-            }
-            if (!syncPayload.lastEventTimestampMs) {
-              syncPayload.lastEventTimestampMs = syncPayload.lastEventTsMs;
+            // Ensure lastModifiedTs is set
+            if (!syncPayload.lastModifiedTs) {
+              syncPayload.lastModifiedTs = Date.now();
             }
           }
 
@@ -189,11 +207,53 @@ export async function syncPendingOutboxQueue(): Promise<{ successCount: number; 
 }
 
 /**
+ * Queries Dexie for 'QUARANTINED' outbox items, resets their retryCount to 0,
+ * sets their status back to 'PENDING', and triggers syncPendingOutboxQueue().
+ */
+export async function retryQuarantinedMutations(): Promise<{ updatedCount: number }> {
+  try {
+    const quarantined = await db.outboxQueue.where("status").equals("QUARANTINED").toArray();
+    if (quarantined.length === 0) {
+      return { updatedCount: 0 };
+    }
+
+    let updatedCount = 0;
+    for (const item of quarantined) {
+      await db.outboxQueue.update(item.queueId!, {
+        status: "PENDING",
+        retryCount: 0
+      });
+      updatedCount++;
+    }
+
+    sqliteHelper.log("success", `[Recovery] Reset ${updatedCount} quarantined mutations back to PENDING.`);
+
+    // Trigger sync
+    syncPendingOutboxQueue();
+
+    return { updatedCount };
+  } catch (err) {
+    console.error("[Recovery] Failed to retry quarantined mutations:", err);
+    return { updatedCount: 0 };
+  }
+}
+
+/**
  * Start automatic background sync manager that listens to connectivity events
  * and triggers periodic queue flushes when online.
  */
 export function startAutoSyncManager() {
   if (typeof window === "undefined") return;
+
+  // Run automatic quarantine recovery check once every 24 hours on app boot
+  const lastRetryTs = localStorage.getItem("life_os_last_quarantine_retry_ts");
+  const now = Date.now();
+  if (!lastRetryTs || (now - Number(lastRetryTs) > 24 * 60 * 60 * 1000)) {
+    localStorage.setItem("life_os_last_quarantine_retry_ts", String(now));
+    retryQuarantinedMutations().catch(err => {
+      console.error("[Boot Recovery] Failed during auto quarantine recovery:", err);
+    });
+  }
 
   // Bind the global drain function requested by manual log engine
   (window as any).drainWebOutboxQueue = syncPendingOutboxQueue;
@@ -267,15 +327,21 @@ export function startAutoSyncManager() {
 
   // Web Core Signal Watcher to listen to user config/profile modifications in real-time
   let unsubOnValue: (() => void) | null = null;
+  let unsubSettingsOnValue: (() => void) | null = null;
   const unsubAuth = auth.onAuthStateChanged((user) => {
     if (unsubOnValue) {
       unsubOnValue();
       unsubOnValue = null;
     }
+    if (unsubSettingsOnValue) {
+      unsubSettingsOnValue();
+      unsubSettingsOnValue = null;
+    }
 
     if (user) {
       const username = getUsernameFromEmail(user.email);
       if (username) {
+        // --- 1. PROFILE / TIMER CONFIG SIGNAL WATCHER ---
         const signalRef = ref(database, `users/${username}/timer/profileLastUpdatedTs`);
         unsubOnValue = onValue(signalRef, async (snapshot) => {
           const remoteTs = snapshot.val();
@@ -328,6 +394,60 @@ export function startAutoSyncManager() {
             }
           }
         });
+
+        // --- 2. DEFAULT CONFIGS / BUTTON SETTINGS SIGNAL WATCHER ---
+        const settingsSignalRef = ref(database, `users/${username}/settingsLastUpdatedTs`);
+        unsubSettingsOnValue = onValue(settingsSignalRef, async (snapshot) => {
+          const remoteTs = snapshot.val();
+          if (remoteTs) {
+            const localTs = localStorage.getItem("last_settings_ts");
+            if (String(remoteTs) !== localTs) {
+              console.log(`[Signal Watcher] Settings updated timestamp changed (${localTs} -> ${remoteTs}). Re-fetching settings/config...`);
+              try {
+                const docRef = doc(firestore, "users", username, "settings", "config");
+                const docSnap = await getDoc(docRef);
+                if (docSnap.exists()) {
+                  const settings = docSnap.data();
+                  
+                  // Cache it locally in Dexie under key config
+                  await db.timerSettings.put({ key: "config", value: settings });
+                  
+                  // Update individual settings in localStorage to update the workspace UI instantly
+                  if (settings) {
+                    if (settings.timerDurationMinutes !== undefined) {
+                      localStorage.setItem("life_os_pomodoro_minutes", JSON.stringify(settings.timerDurationMinutes));
+                    }
+                    if (settings.stopwatchBreakDurationMinutes !== undefined) {
+                      localStorage.setItem("life_os_break_minutes", JSON.stringify(settings.stopwatchBreakDurationMinutes));
+                    }
+                    if (settings.autoStartBreak !== undefined) {
+                      localStorage.setItem("life_os_auto_start_break", JSON.stringify(settings.autoStartBreak));
+                    }
+                    if (settings.autoStartPomo !== undefined) {
+                      localStorage.setItem("life_os_auto_start_pomo", JSON.stringify(settings.autoStartPomo));
+                    }
+                    if (settings.autoStartStopwatchAfterBreak !== undefined) {
+                      localStorage.setItem("life_os_auto_start_sw_after_break", JSON.stringify(settings.autoStartStopwatchAfterBreak));
+                    }
+                    if (settings.publicPresenceVisible !== undefined) {
+                      localStorage.setItem("life_os_public_presence_visible", JSON.stringify(settings.publicPresenceVisible));
+                    }
+                  }
+                  
+                  // Update localStorage with the new timestamp
+                  localStorage.setItem("last_settings_ts", String(remoteTs));
+                  console.log("[Signal Watcher] Default settings config document fetched and written to Dexie & localStorage successfully.");
+                  
+                  // Dispatch global change events to refresh UI displays
+                  window.dispatchEvent(new Event("life_os_sqlite_changed"));
+                  window.dispatchEvent(new Event("life_os_timer_settings_changed"));
+                }
+              } catch (err) {
+                console.error("[Signal Watcher] Firestore default settings re-fetch failed:", err);
+              }
+            }
+          }
+        });
       }
     }
   });
@@ -343,6 +463,9 @@ export function startAutoSyncManager() {
     unsubAuth();
     if (unsubOnValue) {
       unsubOnValue();
+    }
+    if (unsubSettingsOnValue) {
+      unsubSettingsOnValue();
     }
   };
 }

@@ -3,7 +3,7 @@ import { getFirestore } from "firebase/firestore";
 import { db, LocalHistoryVault } from "./dexie_db";
 import { mergeOverlappingStudyIntervals } from "./intervalMerger";
 import { auth, getUsernameFromEmail } from "./firebase";
-import { getStartOfDayMs } from "./timeEngine";
+import { getStartOfDayMs, calculateElapsedFromTimeline } from "./timeEngine";
 import { getWebDeviceId } from "./deviceIdProvider";
 
 // Helper to get active username dynamically
@@ -19,10 +19,10 @@ export function getActiveUsername(): string {
  */
 export async function endAndArchiveWebSession(): Promise<boolean> {
   const session = await db.localActiveSession.toCollection().first();
-  if (!session || session.status === "IDLE") return false;
+  if (!session || session.status === "IDLE" || session.status === "RELAXING") return false;
 
   const nowMs = Date.now();
-  const totalFocusMs = calculateLiveElapsedMs(session.baseFocusTimeMs, session.lastEventTsMs, session.status);
+  const totalFocusMs = calculateElapsedFromTimeline(session.timelineJson);
 
   // --- THE 10-SECOND SHORT-CIRCUIT GUARD ---
   if (totalFocusMs < 10000) {
@@ -58,17 +58,19 @@ export async function endAndArchiveWebSession(): Promise<boolean> {
   }
 
   const recordId = `sess_${nowMs}_${session.tag.toLowerCase()}`;
+  const timeline = session.timelineJson ? JSON.parse(session.timelineJson) : [];
+  const startTimeMs = timeline.length > 0 ? timeline[0].tsMs : nowMs - totalFocusMs;
 
   const vaultRecord: LocalHistoryVault = {
     recordId,
     dateString: dateStr,
     subject: session.tag,
     taskTitle: session.taskTitle,
-    startTimeMs: session.lastEventTsMs - totalFocusMs,
+    startTimeMs,
     endTimeMs: nowMs,
     totalFocusMs,
     durationFormatted: formatDuration(totalFocusMs),
-    startTimeFormatted: formatTimestamp(session.lastEventTsMs - totalFocusMs),
+    startTimeFormatted: formatTimestamp(startTimeMs),
     endTimeFormatted: formatTimestamp(nowMs),
     isSyncedToFirestore: 0,
     mode: "POMODORO",
@@ -109,11 +111,6 @@ export async function endAndArchiveWebSession(): Promise<boolean> {
   }
 
   return true;
-}
-
-export function calculateLiveElapsedMs(baseMs: number, lastTs: number, status: string): number {
-  if (status !== "FOCUSING" || lastTs <= 0) return baseMs;
-  return baseMs + (Date.now() - lastTs);
 }
 
 export function formatDuration(ms: number): string {

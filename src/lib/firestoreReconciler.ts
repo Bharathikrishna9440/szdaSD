@@ -1,4 +1,4 @@
-import { collectionGroup, query, where, getDocs, collection, doc, getDoc } from "firebase/firestore";
+import { collectionGroup, query, where, getDocs, collection, doc, getDoc, Timestamp } from "firebase/firestore";
 import { firestore } from "./firebase";
 import { db } from "./dexie_db";
 import { formatDuration, formatTimestamp } from "./webArchiver";
@@ -23,6 +23,18 @@ export async function reconcileFirestoreHistory(username: string): Promise<void>
 
   const lastPullTsStr = localStorage.getItem("life_os_last_vault_pull_ts") || "0";
   const lastPullTs = Number(lastPullTsStr);
+  const lastPullTimestamp = Timestamp.fromMillis(lastPullTs);
+
+  // Load dead-letter list of corrupted document IDs to prevent infinite query loops
+  let deadLetter: string[] = [];
+  try {
+    const stored = localStorage.getItem("life_os_dead_letter_docs");
+    if (stored) {
+      deadLetter = JSON.parse(stored);
+    }
+  } catch (e) {
+    console.warn("Failed to parse dead-letter docs from localStorage:", e);
+  }
 
   try {
     // Query modified records across the timer module under the timer/daily_records namespace
@@ -30,15 +42,14 @@ export async function reconcileFirestoreHistory(username: string): Promise<void>
       firestore,
       `users/${username}/timer/daily_records`
     );
-    const q = query(sessionsRef, where("lastModifiedMs", ">", lastPullTs));
+    const q = query(sessionsRef, where("lastModifiedMs", ">", lastPullTimestamp));
 
     const snapshot = await getDocs(q);
     
     let maxTimestamp = lastPullTs;
 
     if (snapshot.empty) {
-      // Crucial: Update anchor even when empty so we don't spam queries!
-      localStorage.setItem("life_os_last_vault_pull_ts", String(Date.now()));
+      // Clean: No new documents since the last server pull anchor. Do not advance past the current server-generated anchor.
       return;
     }
 
@@ -46,6 +57,35 @@ export async function reconcileFirestoreHistory(username: string): Promise<void>
 
     // Process documents belonging to the current user
     for (const doc of snapshot.docs) {
+      const docId = doc.id;
+
+      // Safely parse server-side lastModifiedMs timestamp
+      let lastMod = lastPullTs;
+      const docData = doc.data();
+      if (docData && docData.lastModifiedMs) {
+        if (typeof docData.lastModifiedMs.toMillis === "function") {
+          lastMod = docData.lastModifiedMs.toMillis();
+        } else if (typeof docData.lastModifiedMs === "number") {
+          lastMod = docData.lastModifiedMs;
+        } else if (docData.lastModifiedMs.seconds !== undefined) {
+          lastMod = docData.lastModifiedMs.seconds * 1000 + (docData.lastModifiedMs.nanoseconds || 0) / 1000000;
+        } else {
+          const parsed = Number(docData.lastModifiedMs);
+          if (!isNaN(parsed)) {
+            lastMod = parsed;
+          }
+        }
+      }
+
+      // If the document is known to be corrupted, skip it immediately to avoid parsing issues, but advance maxTimestamp to bypass it.
+      if (deadLetter.includes(docId)) {
+        console.log(`[Reconciler] Skipping quarantined/dead-letter document: ${docId}`);
+        if (lastMod > maxTimestamp) {
+          maxTimestamp = lastMod;
+        }
+        continue;
+      }
+
       try {
         const path = doc.ref.path;
         if (!path.includes(`/users/${username}/timer/daily_records/`)) {
@@ -57,15 +97,13 @@ export async function reconcileFirestoreHistory(username: string): Promise<void>
         // ECHO GUARD: If this record was uploaded by THIS exact browser, skip re-processing!
         if (data.sourceDeviceId === myDeviceId) {
           console.log(`[Reconciler] Skipping echo payload from self (${myDeviceId})`);
+          if (lastMod > maxTimestamp) {
+            maxTimestamp = lastMod;
+          }
           continue;
         }
 
-        const recordId = data.id || doc.id;
-        const lastMod = Number(data.lastModifiedMs) || Date.now();
-
-        if (lastMod > maxTimestamp) {
-          maxTimestamp = lastMod;
-        }
+        const recordId = data.id || docId;
 
         if (data.isDeleted === true) {
           // Execute deletion in Dexie
@@ -136,18 +174,31 @@ export async function reconcileFirestoreHistory(username: string): Promise<void>
             console.error("[Downstream] Failed to sync to SQLite:", e);
           }
         }
+
+        // Successfully parsed and processed, advance the max server timestamp cursor
+        if (lastMod > maxTimestamp) {
+          maxTimestamp = lastMod;
+        }
       } catch (docErr) {
-        console.warn("[Firestore Reconciler] Error parsing document, skipping but advancing maxTimestamp:", docErr);
-        const lastMod = Number(doc.data()?.lastModifiedMs) || Date.now();
+        console.warn(`[Firestore Reconciler] Error parsing document ${docId}, adding to dead-letter storage and skipping:`, docErr);
+        
+        if (!deadLetter.includes(docId)) {
+          deadLetter.push(docId);
+          try {
+            localStorage.setItem("life_os_dead_letter_docs", JSON.stringify(deadLetter));
+          } catch (e) {
+            console.warn("Failed to update dead-letter storage in localStorage:", e);
+          }
+        }
+
         if (lastMod > maxTimestamp) {
           maxTimestamp = lastMod;
         }
       }
     }
 
-    // Ensure we update last pull timestamp so we don't query same records next time
-    const nextPullTs = Math.max(maxTimestamp, Date.now());
-    localStorage.setItem("life_os_last_vault_pull_ts", String(nextPullTs));
+    // Update pagination pull anchor strictly tracking highest server-reported timestamp (avoiding local clock skew completely!)
+    localStorage.setItem("life_os_last_vault_pull_ts", String(maxTimestamp));
 
     // Dispatch event to refresh UI lists and displays
     if (typeof window !== "undefined") {
